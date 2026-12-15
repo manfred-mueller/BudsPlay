@@ -41,6 +41,7 @@ class PlayerService : Service() {
 
     companion object {
         const val TAG = "BudsPlay"
+        const val REPEAT_PAUSE_MS = 5_000L
         const val CHANNEL_ID = "playback_channel"
         const val NOTIFICATION_ID = 1
         const val DEFAULT_EQ_PRESET = 2  // Index von "Entspannung" in eqPresets
@@ -61,6 +62,22 @@ class PlayerService : Service() {
     }
 
     private val binder = LocalBinder()
+
+    // Wiederholung mit Pause; wird bei Pause, Stopp oder neuer Wahl abgebrochen
+    private val repeatHandler = Handler(Looper.getMainLooper())
+    private var repeatPending = false
+
+    private fun scheduleRepeat(slot: Int) {
+        repeatPending = true
+        repeatHandler.postDelayed({
+            if (repeatPending && currentSlot == slot && isBluetoothOutputActive()) playSlot(slot)
+        }, REPEAT_PAUSE_MS)
+    }
+
+    private fun cancelRepeat() {
+        repeatPending = false
+        repeatHandler.removeCallbacksAndMessages(null)
+    }
     private lateinit var mediaSession: MediaSessionCompat
     private lateinit var audioManager: AudioManager
     private lateinit var focusRequest: AudioFocusRequest
@@ -262,7 +279,6 @@ class PlayerService : Service() {
     var currentSlot: Int = 1
         private set
 
-    private var isAutoRepeating = false  // Flag: verhindert Race Condition bei Repeat
     private var announcementPlayer: MediaPlayer? = null  // Für Sprachansagen
 
     var onSlotChanged: ((slot: Int, title: String) -> Unit)? = null
@@ -289,6 +305,7 @@ class PlayerService : Service() {
     override fun onBind(intent: Intent): IBinder = binder
 
     override fun onDestroy() {
+        repeatHandler.removeCallbacksAndMessages(null)
         try { unregisterReceiver(noisyReceiver) } catch (e: IllegalArgumentException) { Log.w(TAG, "Receiver nicht registriert", e) }
         keepAliveHandler.removeCallbacksAndMessages(null)
         stopKeepAliveTone()
@@ -303,6 +320,7 @@ class PlayerService : Service() {
 
     /** Spielt Ansage ab und startet Track danach */
     private fun playAnnouncementThenPlay(announcementResId: Int) {
+        cancelRepeat()
         if (!isBluetoothOutputActive()) return
         applySlotSettings(currentSlot)
         announcementPlayer?.release()
@@ -340,6 +358,7 @@ class PlayerService : Service() {
         mediaSession = MediaSessionCompat(this, "BudsPlay").apply {
             setCallback(object : MediaSessionCompat.Callback() {
                 override fun onPlay() {
+                    cancelRepeat()
                     if (mediaPlayer?.isPlaying != true && !bluetoothOutputOrHint()) return
                     // Single Tap → Play/Pause des aktuellen Slots
                     if (mediaPlayer?.isPlaying == true) {
@@ -362,11 +381,13 @@ class PlayerService : Service() {
                     }
                 }
                 override fun onPause() {
+                    cancelRepeat()
                     mediaPlayer?.pause()
                     updatePlaybackState(PlaybackStateCompat.STATE_PAUSED)
                     onPlaybackChanged?.invoke(false)
                 }
                 override fun onStop() {
+                    cancelRepeat()
                     mediaPlayer?.stop()
                     setActive(false)
                     updatePlaybackState(PlaybackStateCompat.STATE_STOPPED)
@@ -459,27 +480,22 @@ class PlayerService : Service() {
     private fun abandonAudioFocus() { audioManager.abandonAudioFocusRequest(focusRequest) }
 
     fun playSlot(slot: Int) {
+        cancelRepeat()
         if (!bluetoothOutputOrHint()) return
         applySlotSettings(slot)
-        // Benutzer hat einen anderen Track gewählt → Repeat-Autoplay unterbrechen
-        if (slot != currentSlot) {
-            isAutoRepeating = false
-        }
 
         val uri = (if (slot == 0) track0 else if (slot == 1) track1 else track2) ?: return
 
         // Track bereits vorbereitet → direkt starten
         if (currentSlot == slot && mediaPlayer != null) {
-            stopKeepAliveTone()
-            requestAudioFocus()
-            mediaPlayer?.setVolume(1f, 1f)
-            mediaPlayer?.start()
-            applyEqualizer(mediaPlayer!!.audioSessionId)
-            val title = titleFromUri(uri)
-            updatePlaybackState(PlaybackStateCompat.STATE_PLAYING)
-            startForeground(NOTIFICATION_ID, buildNotification())
-            onSlotChanged?.invoke(slot, title)
-            onPlaybackChanged?.invoke(true)
+            onSlotChanged?.invoke(slot, titleFromUri(uri))
+            playAnnouncementThenPlay(
+                when (slot) {
+                    0 -> R.raw.track1
+                    1 -> R.raw.track2
+                    else -> R.raw.track3
+                }
+            )
             return
         }
 
@@ -499,7 +515,6 @@ class PlayerService : Service() {
                 stopKeepAliveTone()
                 requestAudioFocus()
                 setVolume(1f, 1f)
-                start()
                 // Equalizer an neue AudioSession hängen
                 applyEqualizer(audioSessionId)
                 mediaSession.isActive = true
@@ -514,7 +529,7 @@ class PlayerService : Service() {
                     1 -> R.raw.track2
                     else -> R.raw.track3
                 }
-                playAnnouncement(announcementResId)
+                playAnnouncementThenPlay(announcementResId)
 
                 onSlotChanged?.invoke(slot, title)
                 onPlaybackChanged?.invoke(true)
@@ -522,10 +537,9 @@ class PlayerService : Service() {
             setOnCompletionListener {
                 // Repeat-Einstellung prüfen
                 val repeatMode = TrackPrefs.loadRepeatMode(applicationContext, slot)
-                if (repeatMode == 1 && currentSlot == slot && !isAutoRepeating) {
-                    // Repeat aktiv & Slot nicht gewechselt → Track erneut abspielen
-                    isAutoRepeating = true
-                    playSlot(slot)
+                if (repeatMode == 1 && currentSlot == slot) {
+                    // Repeat aktiv & Slot nicht gewechselt → nach Pause erneut abspielen
+                    scheduleRepeat(slot)
                 } else {
                     updatePlaybackState(PlaybackStateCompat.STATE_STOPPED)
                     onPlaybackChanged?.invoke(false)
@@ -577,9 +591,8 @@ class PlayerService : Service() {
             setOnCompletionListener {
                 // Repeat-Einstellung prüfen
                 val repeatMode = TrackPrefs.loadRepeatMode(applicationContext, slot)
-                if (repeatMode == 1 && currentSlot == slot && !isAutoRepeating) {
+                if (repeatMode == 1 && currentSlot == slot) {
                     // Repeat aktiv & Slot nicht gewechselt → Track erneut vorbereiten
-                    isAutoRepeating = true
                     prepareSlot(slot)
                 } else {
                     updatePlaybackState(PlaybackStateCompat.STATE_STOPPED)
@@ -599,6 +612,7 @@ class PlayerService : Service() {
     }
 
     fun togglePlayPause() {
+        cancelRepeat()
         if (mediaPlayer?.isPlaying != true && !bluetoothOutputOrHint()) return
         if (mediaPlayer?.isPlaying == true) {
             mediaPlayer?.pause()
@@ -621,6 +635,7 @@ class PlayerService : Service() {
     fun seekTo(ms: Int) { mediaPlayer?.seekTo(ms) }
 
     fun stopPlayback() {
+        cancelRepeat()
         mediaSession.controller.transportControls.stop()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
