@@ -70,7 +70,7 @@ class PlayerService : Service() {
     private fun scheduleRepeat(slot: Int) {
         repeatPending = true
         repeatHandler.postDelayed({
-            if (repeatPending && currentSlot == slot && isBluetoothOutputActive()) playSlot(slot)
+            if (repeatPending && currentSlot == slot && isBluetoothOutputActive()) restartForRepeat(slot)
         }, REPEAT_PAUSE_MS)
     }
 
@@ -352,6 +352,16 @@ class PlayerService : Service() {
             if (token == announceToken) startTrack()
         }
         player.start()
+    }
+
+    /** Wiederholung: Track ohne Ansage neu starten (Ansage nur bei manuellem Start) */
+    private fun restartForRepeat(slot: Int) {
+        if (!trackReady || mediaPlayer == null) {
+            playSlot(slot)
+            return
+        }
+        applySlotSettings(slot)
+        startTrack()
     }
 
     /** Startet den Track, sofern er vorbereitet ist */
