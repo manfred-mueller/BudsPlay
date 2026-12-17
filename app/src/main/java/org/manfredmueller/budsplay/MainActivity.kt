@@ -453,7 +453,7 @@ class MainActivity : AppCompatActivity() {
         val next = (current + 1) % 2  // 0↔1
         TrackPrefs.saveRepeatMode(this, slot, next)
         updateRepeatButtonUI(slot)
-        showRepeatModeToast(next)
+        showRepeatModeToast(slot, next)
     }
 
     private fun updateRepeatButtonUI(slot: Int) {
@@ -466,12 +466,12 @@ class MainActivity : AppCompatActivity() {
         btn.alpha = if (mode == 0) 0.5f else 1.0f
     }
 
-    private fun showRepeatModeToast(mode: Int) {
+    private fun showRepeatModeToast(slot: Int, mode: Int) {
         val text = if (mode == 0) getString(R.string.repeat_off) else getString(R.string.repeat_on)
         Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
 
-        // Sprachansage: "Track X" + "Repeat ein/aus"
-        val trackResId = when (currentSlot) {
+        // Sprachansage: "Track X" (der Track, dessen Repeat-Knopf gedrückt wurde) + "Repeat ein/aus"
+        val trackResId = when (slot) {
             0 -> R.raw.track1
             1 -> R.raw.track2
             else -> R.raw.track3
