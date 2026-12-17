@@ -77,7 +77,13 @@ class PlayerService : Service() {
     private fun cancelRepeat() {
         repeatPending = false
         repeatHandler.removeCallbacksAndMessages(null)
+        stopAnnouncement()
     }
+
+    // Zählt Ansage-Starts; alte Ansagen dürfen keinen Track mehr starten
+    private var announceToken = 0
+    // true, sobald der Track vorbereitet ist (verhindert start() auf nicht bereitem Player)
+    private var trackReady = false
     private lateinit var mediaSession: MediaSessionCompat
     private lateinit var audioManager: AudioManager
     private lateinit var focusRequest: AudioFocusRequest
@@ -143,6 +149,14 @@ class PlayerService : Service() {
     }
 
     /** Wendet die gespeicherten Einstellungen des Tracks an; beim Start der Wiedergabe */
+    /** Speichert die aktuelle Systemlautstärke für den angegebenen Slot (auch bei Hardware-Tasten) */
+    private fun storeVolumeFor(slot: Int) {
+        if (slot !in 0..2) return
+        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        val pct = (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) * 100f / max).roundToInt()
+        slotPrefs.edit { putInt("s${slot}_volume", pct) }
+    }
+
     private fun applySlotSettings(slot: Int) {
         if (slot !in 0..2) return
         val savedVol = getSlotInt(slot, "volume", -1)
@@ -320,25 +334,56 @@ class PlayerService : Service() {
 
     /** Spielt Ansage ab und startet Track danach */
     private fun playAnnouncementThenPlay(announcementResId: Int) {
-        cancelRepeat()
+        cancelRepeat()  // bricht auch eine laufende Ansage ab
         if (!isBluetoothOutputActive()) return
         applySlotSettings(currentSlot)
-        announcementPlayer?.release()
-        announcementPlayer = MediaPlayer.create(this, announcementResId)
-        announcementPlayer?.setVolume(0.25f, 0.25f)  // 25% Lautstärke (~-12dB)
-        announcementPlayer?.setOnCompletionListener {
+        val token = announceToken
+        val player = MediaPlayer.create(this, announcementResId)
+        if (player == null) {
+            startTrack()
+            return
+        }
+        announcementPlayer = player
+        player.setVolume(0.25f, 0.25f)  // 25% Lautstärke (~-12dB)
+        player.setOnCompletionListener {
             it.release()
-            announcementPlayer = null
-            // Nach Ansage: Track starten
+            if (announcementPlayer === it) announcementPlayer = null
+            // Nur starten, wenn in der Zwischenzeit keine neue Aktion gestartet wurde
+            if (token == announceToken) startTrack()
+        }
+        player.start()
+    }
+
+    /** Startet den Track, sofern er vorbereitet ist */
+    private fun startTrack() {
+        if (!trackReady || mediaPlayer == null) return
+        try {
             stopKeepAliveTone()
             requestAudioFocus()
             mediaPlayer?.setVolume(1f, 1f)
             mediaPlayer?.start()
-            updatePlaybackState(PlaybackStateCompat.STATE_PLAYING)
-            startForeground(NOTIFICATION_ID, buildNotification())
-            onPlaybackChanged?.invoke(true)
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Track konnte nicht gestartet werden", e)
+            return
         }
-        announcementPlayer?.start()
+        updatePlaybackState(PlaybackStateCompat.STATE_PLAYING)
+        startForeground(NOTIFICATION_ID, buildNotification())
+        onPlaybackChanged?.invoke(true)
+    }
+
+    /** Bricht eine laufende Ansage ab, sie startet danach keinen Track mehr */
+    private fun stopAnnouncement() {
+        announceToken++
+        announcementPlayer?.let { p ->
+            p.setOnCompletionListener(null)
+            try {
+                p.stop()
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "Ansage konnte nicht gestoppt werden", e)
+            }
+            p.release()
+        }
+        announcementPlayer = null
     }
 
     /** Spielt Ansage-MP3 ab (nur Ansage, kein Auto-Play) */
@@ -482,6 +527,7 @@ class PlayerService : Service() {
     fun playSlot(slot: Int) {
         cancelRepeat()
         if (!bluetoothOutputOrHint()) return
+        storeVolumeFor(currentSlot)
         applySlotSettings(slot)
 
         val uri = (if (slot == 0) track0 else if (slot == 1) track1 else track2) ?: return
@@ -501,6 +547,7 @@ class PlayerService : Service() {
 
         // Sonst neu laden
         currentSlot = slot
+        trackReady = false
         mediaPlayer?.reset() ?: run { mediaPlayer = MediaPlayer() }
 
         mediaPlayer?.apply {
@@ -512,6 +559,7 @@ class PlayerService : Service() {
             )
             setDataSource(applicationContext, uri)
             setOnPreparedListener {
+                trackReady = true
                 stopKeepAliveTone()
                 requestAudioFocus()
                 setVolume(1f, 1f)
@@ -548,6 +596,8 @@ class PlayerService : Service() {
             setOnErrorListener { _, _, _ ->
                 // Defekte/nicht lesbare Datei: Player zurücksetzen statt hängen bleiben
                 currentSlot = -1
+                trackReady = false
+                stopAnnouncement()
                 reset()
                 updatePlaybackState(PlaybackStateCompat.STATE_STOPPED)
                 onPlaybackChanged?.invoke(false)
@@ -563,7 +613,10 @@ class PlayerService : Service() {
      */
     fun prepareSlot(slot: Int) {
         val uri = (if (slot == 0) track0 else if (slot == 1) track1 else track2) ?: return
+        cancelRepeat()  // stoppt auch eine laufende Ansage
+        storeVolumeFor(currentSlot)
         currentSlot = slot
+        trackReady = false
 
         mediaPlayer?.reset() ?: run { mediaPlayer = MediaPlayer() }
 
@@ -576,6 +629,7 @@ class PlayerService : Service() {
             )
             setDataSource(applicationContext, uri)
             setOnPreparedListener {
+                trackReady = true
                 // Kein start() — aber Audio Focus anfordern!
                 requestAudioFocus()
                 setVolume(1f, 1f)
@@ -602,6 +656,8 @@ class PlayerService : Service() {
             setOnErrorListener { _, _, _ ->
                 // Defekte/nicht lesbare Datei: Player zurücksetzen statt hängen bleiben
                 currentSlot = -1
+                trackReady = false
+                stopAnnouncement()
                 reset()
                 updatePlaybackState(PlaybackStateCompat.STATE_STOPPED)
                 onPlaybackChanged?.invoke(false)
@@ -636,6 +692,7 @@ class PlayerService : Service() {
 
     fun stopPlayback() {
         cancelRepeat()
+        storeVolumeFor(currentSlot)
         mediaSession.controller.transportControls.stop()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
